@@ -1,0 +1,138 @@
+name: Build VectorCraft v0.26.0 APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to pull web bundle from"
+        required: true
+        default: "v0.26.0"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Download & unpack VectorCraft web bundle
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p mobile/www_src mobile/dist
+
+          ASSET_NAME="vectorcraft-web-${TAG#v}.zip"
+          URL="https://github.com/storytold/vectorcraft/releases/download/${TAG}/${ASSET_NAME}"
+          echo "Trying $URL"
+
+          if ! curl -fL --retry 3 "$URL" -o mobile/www_src/bundle.zip; then
+            API="https://api.github.com/repos/storytold/vectorcraft/releases/tags/${TAG}"
+            FOUND=$(curl -fsSL "$API" | jq -r '.assets[] | select(.name | test("web.*\\.zip$"; "i")) | .browser_download_url' | head -n 1)
+            test -n "$FOUND" && [ "$FOUND" != "null" ]
+            curl -fL --retry 3 "$FOUND" -o mobile/www_src/bundle.zip
+          fi
+
+          unzip -q mobile/www_src/bundle.zip -d mobile/dist
+          if [ ! -f mobile/dist/index.html ]; then
+            SUB=$(find mobile/dist -maxdepth 2 -name index.html | head -n 1)
+            test -n "$SUB"
+            mv "$(dirname "$SUB")"/* mobile/dist/
+          fi
+
+      - name: Inject touch modifier bar (Shift, Ctrl, Alt)
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const file = "mobile/dist/index.html";
+            let html = fs.readFileSync(file, "utf8");
+            const block = `
+          <style id="vc-mods-css">
+            canvas { touch-action: none; }
+            #vc-mods {
+              position: fixed; left: 12px; bottom: 12px; z-index: 2147483647;
+              display: flex; gap: 8px; padding: 6px; border-radius: 10px;
+              background: rgba(18,20,26,0.88); font-family: system-ui, sans-serif;
+            }
+            #vc-mods button {
+              border: 1px solid rgba(255,255,255,0.25); border-radius: 8px;
+              padding: 8px 12px; color: #fff; background: #2c313c; font-weight: 600;
+            }
+            #vc-mods button[aria-pressed="true"] { background: #2563eb; }
+          </style>
+          <script id="vc-mods-js">
+            (() => {
+              const state = { Shift: false, Control: false, Alt: false };
+              const codes = { Shift: "ShiftLeft", Control: "ControlLeft", Alt: "AltLeft" };
+              const fire = (key, type) => {
+                const ev = new KeyboardEvent(type, {
+                  key, code: codes[key], bubbles: true, cancelable: true,
+                  shiftKey: state.Shift, ctrlKey: state.Control, altKey: state.Alt
+                });
+                window.dispatchEvent(ev);
+                document.dispatchEvent(ev);
+                const c = document.querySelector("canvas");
+                if (c) c.dispatchEvent(ev);
+              };
+              window.addEventListener("DOMContentLoaded", () => {
+                const bar = document.createElement("div");
+                bar.id = "vc-mods";
+                [["Shift","Shift"],["Ctrl","Control"],["Alt","Alt"]].forEach(([label, key]) => {
+                  const b = document.createElement("button");
+                  b.type = "button";
+                  b.textContent = label;
+                  b.setAttribute("aria-pressed", "false");
+                  b.onclick = () => {
+                    state[key] = !state[key];
+                    b.setAttribute("aria-pressed", String(state[key]));
+                    fire(key, state[key] ? "keydown" : "keyup");
+                  };
+                  bar.appendChild(b);
+                });
+                document.body.appendChild(bar);
+              });
+            })();
+          </script>`;
+            html = html.includes("</body>") ? html.replace("</body>", block + "\n</body>") : html + block;
+            fs.writeFileSync(file, html);
+          '
+
+      - name: Scaffold Capacitor Android app
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          npm init -y
+          npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init "VectorCraft" "app.vectorcraft.mobile" --web-dir dist
+          npx cap add android
+          npx cap copy android
+
+      - name: Assemble debug APK
+        working-directory: mobile/android
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectorcraft-v0.26.0-debug-apk
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
